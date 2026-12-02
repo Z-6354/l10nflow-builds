@@ -85,6 +85,18 @@ jobs:
                   'Invalid patch ref.')
           require(type(lock['timestamp']) is int and lock['timestamp'] > 0, 'Invalid timestamp.')
           require(re.fullmatch(r'[0-9a-f]{64}', lock['patch_sha256']), 'Invalid patch hash.')
+          policy = lock.get('snapshot_policy', {'git_commit_author_name': 'L10nFlow', 'git_commit_author_email': 'l10nflow@example.invalid', 'max_patch_bytes': 1048576, 'max_patch_expanded_bytes': 33554432, 'max_patch_files': 43})
+          require(isinstance(policy, dict), 'Invalid snapshot policy.')
+          author_name = policy.get('git_commit_author_name')
+          author_email = policy.get('git_commit_author_email')
+          require(all(isinstance(value, str) and value.strip()
+                      and not re.search(r'[<>\x00-\x1f\x7f]', value)
+                      for value in (author_name, author_email)), 'Invalid snapshot Git identity.')
+          max_bytes = policy.get('max_patch_bytes')
+          max_expanded_bytes = policy.get('max_patch_expanded_bytes')
+          max_files = policy.get('max_patch_files')
+          require(all(type(value) is int and value > 0
+                      for value in (max_bytes, max_expanded_bytes, max_files)), 'Invalid patch limits.')
 
           base_env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                           GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='https',
@@ -111,15 +123,15 @@ jobs:
               lock['patch_ref'], cwd='patch', auth=True)
           require(git('rev-parse', 'FETCH_HEAD', cwd='patch').decode().strip() == lock['patch_commit'],
                   'Patch branch moved.')
-          require(int(git('cat-file', '-s', 'FETCH_HEAD:translations.json.gz', cwd='patch')) <= 1024 * 1024,
-                  'Patch exceeds size limit.')
+          size = int(git('cat-file', '-s', 'FETCH_HEAD:translations.json.gz', cwd='patch'))
+          require(0 < size <= max_bytes, 'Patch exceeds size limit.')
           patch = git('show', 'FETCH_HEAD:translations.json.gz', cwd='patch')
           require(hashlib.sha256(patch).hexdigest() == lock['patch_sha256'], 'Patch hash mismatch.')
           with gzip.GzipFile(fileobj=io.BytesIO(patch)) as archive:
-              raw = archive.read(32 * 1024 * 1024 + 1)
-          require(len(raw) <= 32 * 1024 * 1024, 'Expanded patch exceeds size limit.')
+              raw = archive.read(max_expanded_bytes + 1)
+          require(len(raw) <= max_expanded_bytes, 'Expanded patch exceeds size limit.')
           files = json.loads(raw)
-          require(isinstance(files, dict) and 0 < len(files) <= 43,
+          require(isinstance(files, dict) and 0 < len(files) <= max_files,
                   'Invalid patch file list.')
 
           git('init', '--bare', 'snapshot')
@@ -148,8 +160,8 @@ jobs:
 
           tree = snapshot('write-tree').decode().strip()
           for role in ('AUTHOR', 'COMMITTER'):
-              base_env[f'GIT_{role}_NAME'] = 'L10nFlow'
-              base_env[f'GIT_{role}_EMAIL'] = 'l10nflow@example.invalid'
+              base_env[f'GIT_{role}_NAME'] = author_name
+              base_env[f'GIT_{role}_EMAIL'] = author_email
               base_env[f'GIT_{role}_DATE'] = f'@{lock["timestamp"]} +0000'
           message = 'Apply verified L10nFlow translations'
           commit = snapshot('commit-tree', tree, '-m', message).decode().strip()
