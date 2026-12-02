@@ -1,0 +1,294 @@
+name: L10nFlow Windows installer
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        required: true
+        type: string
+      installer_version:
+        required: true
+        type: string
+      dispatch_id:
+        required: true
+        type: string
+      patch_lock:
+        required: false
+        default: ''
+        type: string
+      r2_upload_ticket:
+        required: false
+        default: ''
+        type: string
+      r2_callback_url:
+        required: false
+        default: ''
+        type: string
+      update_url:
+        required: false
+        default: ''
+        type: string
+      update_public_key:
+        required: false
+        default: ''
+        type: string
+      update_project_id:
+        required: false
+        default: ''
+        type: string
+run-name: l10nflow:${{ inputs.candidate_sha }}:${{ inputs.installer_version }}:${{ inputs.dispatch_id }}
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    if: ${{ inputs.patch_lock != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Rebuild and publish the locked orphan snapshot
+        shell: bash
+        env:
+          SNAPSHOT_TOKEN: ${{ github.token }}
+          PATCH_LOCK: ${{ inputs.patch_lock }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import gzip
+          import hashlib
+          import io
+          import json
+          import os
+          import re
+          import subprocess
+
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+
+          lock = json.loads(os.environ['PATCH_LOCK'])
+          expected = os.environ['CANDIDATE_SHA']
+          sha = r'[0-9a-f]{40}'
+          repo_name = r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
+          require(all(re.fullmatch(sha, value) for value in (
+              expected, lock['source_sha'], lock['patch_commit']
+          )), 'Invalid locked commit.')
+          repository = os.environ['GITHUB_REPOSITORY']
+          upstream = lock['source_repository']
+          require(re.fullmatch(repo_name, upstream) and re.fullmatch(repo_name, repository)
+                  and upstream.casefold() != repository.casefold(), 'Invalid snapshot repositories.')
+          require(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}', lock['project_slug']), 'Invalid project slug.')
+          require(re.fullmatch(r'refs/heads/l10nflow/candidate/[0-9a-f-]{36}', lock['patch_ref']),
+                  'Invalid patch ref.')
+          require(type(lock['timestamp']) is int and lock['timestamp'] > 0, 'Invalid timestamp.')
+          require(re.fullmatch(r'[0-9a-f]{64}', lock['patch_sha256']), 'Invalid patch hash.')
+
+          base_env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                          GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='https',
+                          GIT_NO_REPLACE_OBJECTS='1', GIT_LFS_SKIP_SMUDGE='1')
+          token = base_env.pop('SNAPSHOT_TOKEN')
+          url = f'https://github.com/{repository}.git'
+          credential = base64.b64encode(f'x-access-token:{token}'.encode()).decode()
+          print(f'::add-mask::{credential}', flush=True)
+
+
+          def git(*args, cwd=None, auth=False, data=None, check=True):
+              config = ['-c', 'core.hooksPath=/dev/null', '-c', 'http.followRedirects=false']
+              env = base_env.copy()
+              if auth:
+                  env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0=f'http.{url}.extraHeader',
+                             GIT_CONFIG_VALUE_0=f'AUTHORIZATION: basic {credential}')
+              result = subprocess.run(['git', *config, *args], cwd=cwd, env=env, input=data,
+                                      stdout=subprocess.PIPE, check=check)
+              return result.stdout if check else result.returncode
+
+
+          git('init', '--bare', 'patch')
+          git('fetch', '--depth=1', '--no-tags', '--no-recurse-submodules', '--', url,
+              lock['patch_ref'], cwd='patch', auth=True)
+          require(git('rev-parse', 'FETCH_HEAD', cwd='patch').decode().strip() == lock['patch_commit'],
+                  'Patch branch moved.')
+          require(int(git('cat-file', '-s', 'FETCH_HEAD:translations.json.gz', cwd='patch')) <= 1024 * 1024,
+                  'Patch exceeds size limit.')
+          patch = git('show', 'FETCH_HEAD:translations.json.gz', cwd='patch')
+          require(hashlib.sha256(patch).hexdigest() == lock['patch_sha256'], 'Patch hash mismatch.')
+          with gzip.GzipFile(fileobj=io.BytesIO(patch)) as archive:
+              raw = archive.read(32 * 1024 * 1024 + 1)
+          require(len(raw) <= 32 * 1024 * 1024, 'Expanded patch exceeds size limit.')
+          files = json.loads(raw)
+          require(isinstance(files, dict) and 0 < len(files) <= 43,
+                  'Invalid patch file list.')
+
+          git('init', '--bare', 'snapshot')
+
+
+          def snapshot(*args, **kwargs):
+              return git(*args, cwd='snapshot', **kwargs)
+
+
+          snapshot('fetch', '--depth=1', '--no-tags', '--no-recurse-submodules', '--',
+                   f'https://github.com/{upstream}.git', lock['source_sha'])
+          require(snapshot('rev-parse', 'FETCH_HEAD^{commit}').decode().strip() == lock['source_sha'],
+                  'Upstream commit differs from lock.')
+          snapshot('read-tree', lock['source_sha'])
+          paths = snapshot('ls-files', '-z').rstrip(b'\0').split(b'\0')
+          workflows = [path for path in paths if path.lower().startswith(b'.github/workflows/')]
+          if workflows:
+              snapshot('--work-tree=.', 'update-index', '--force-remove', '-z', '--stdin',
+                       data=b'\0'.join(workflows) + b'\0')
+          for path, content in sorted(files.items()):
+              require(re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*', path)
+                      and all(not part.startswith('.') for part in path.split('/'))
+                      and isinstance(content, str), 'Invalid patch path or file content.')
+              blob = snapshot('hash-object', '-w', '--stdin', data=content.encode('utf-8')).decode().strip()
+              snapshot('update-index', '--add', '--cacheinfo', f'100644,{blob},{path}')
+
+          tree = snapshot('write-tree').decode().strip()
+          for role in ('AUTHOR', 'COMMITTER'):
+              base_env[f'GIT_{role}_NAME'] = 'L10nFlow'
+              base_env[f'GIT_{role}_EMAIL'] = 'l10nflow@example.invalid'
+              base_env[f'GIT_{role}_DATE'] = f'@{lock["timestamp"]} +0000'
+          message = 'Apply verified L10nFlow translations'
+          commit = snapshot('commit-tree', tree, '-m', message).decode().strip()
+          require(commit == expected, 'Reconstructed snapshot differs from frozen candidate.')
+          ref = f'refs/heads/projects/{lock["project_slug"]}'
+
+
+          def remote_head():
+              value = snapshot('ls-remote', '--refs', '--', url, ref, auth=True).decode().split()
+              return value[0] if value else ''
+
+
+          previous = remote_head()
+          if previous != commit:
+              if previous:
+                  snapshot('fetch', '--depth=1', '--no-tags', '--no-recurse-submodules', '--',
+                           url, previous, auth=True)
+                  previous_time = int(snapshot('show', '-s', '--format=%ct', previous))
+                  require(previous_time <= lock['timestamp'], 'A newer project snapshot exists.')
+              status = snapshot('push', f'--force-with-lease={ref}:{previous}', '--', url,
+                                f'{commit}:{ref}', auth=True, check=False)
+              require(status == 0 or remote_head() == commit, 'Snapshot push failed.')
+          PY
+  build:
+    needs: snapshot
+    if: >-
+      ${{ !cancelled() && (needs.snapshot.result == 'success' ||
+      (needs.snapshot.result == 'skipped' && inputs.patch_lock == '')) }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      T3CODE_DESKTOP_VERSION: ${{ inputs.installer_version }}
+      L10NFLOW_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+    steps:
+      - name: Validate locked dispatch inputs
+        shell: pwsh
+        run: |
+          if ($env:L10NFLOW_CANDIDATE_SHA -cnotmatch '\A[0-9a-f]{40}\z') {
+            throw 'Invalid candidate SHA.'
+          }
+          $versionPattern = '\A(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}\z'
+          if ($env:T3CODE_DESKTOP_VERSION -cnotmatch $versionPattern) {
+            throw 'Invalid installer version.'
+          }
+          if (($env:T3CODE_DESKTOP_VERSION.Split('.') | Where-Object { [int]$_ -gt 65535 })) {
+            throw 'Installer version exceeds the Windows limit.'
+          }
+      - name: Check out the locked candidate
+        shell: pwsh
+        env:
+          L10NFLOW_CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          $root = Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) 'l10n'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
+          "L10NFLOW_BUILD_ROOT=$root" >> $env:GITHUB_ENV
+          Set-Location -LiteralPath $root
+          git init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config --local core.longpaths true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $url = "https://github.com/$env:GITHUB_REPOSITORY.git"
+          $env:GIT_CONFIG_COUNT = '1'
+          $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader'
+          $credential = "x-access-token:$env:L10NFLOW_CHECKOUT_TOKEN"
+          $basic = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($credential))
+          Write-Output "::add-mask::$basic"
+          $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $basic"
+          try {
+            git fetch --depth=1 --no-tags --no-recurse-submodules $url $env:L10NFLOW_CANDIDATE_SHA
+            if ($LASTEXITCODE -ne 0) { throw 'Candidate fetch failed.' }
+          } finally {
+            Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0
+            Remove-Item Env:L10NFLOW_CHECKOUT_TOKEN
+          }
+          git checkout --detach --no-recurse-submodules FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((git rev-parse HEAD) -cne $env:L10NFLOW_CANDIDATE_SHA) {
+            throw 'Checked out commit differs from the locked candidate.'
+          }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Install pinned dependencies
+        working-directory: ${{ env.L10NFLOW_BUILD_ROOT }}
+        shell: pwsh
+        run: |
+          corepack enable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          corepack pnpm@12.14.0 install --frozen-lockfile
+          exit $LASTEXITCODE
+      - name: Build localized Windows x64 installer
+        working-directory: ${{ env.L10NFLOW_BUILD_ROOT }}
+        env:
+          L10NFLOW_UPDATE_URL: ${{ inputs.update_url }}
+        shell: pwsh
+        run: |
+          @'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          url = os.environ['L10NFLOW_UPDATE_URL']
+          parsed = urlsplit(url)
+          if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
+                  or parsed.password is not None or parsed.query or parsed.fragment
+                  or any(c.isspace() or ord(c) < 32 for c in url)):
+              raise SystemExit('Expected a public HTTPS desktop update URL')
+          path = Path('scripts/build-desktop-artifact.ts')
+          if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+              raise SystemExit('Missing trusted desktop packager path')
+          original = path.read_bytes()
+          anchor = b'const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);'
+          if original.count(anchor) != 1:
+              raise SystemExit('Unrecognized desktop publish configuration')
+          replacement = (
+              'const publishConfig = { provider: "generic" as const, url: '
+              + json.dumps(url) + ', channel: "latest" };'
+          )
+          path.write_bytes(original.replace(anchor, replacement.encode()))
+          '@ | python -I -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:T3CODE_DESKTOP_SIGNED = 'false'
+          $env:T3CODE_DESKTOP_MOCK_UPDATES = 'false'
+          corepack pnpm@12.14.0 run dist:desktop:win:x64
+          exit $LASTEXITCODE
+      - name: Verify installer metadata
+        id: installer
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:L10NFLOW_BUILD_ROOT "release/T3-Code-$env:T3CODE_DESKTOP_VERSION-x64.exe"
+          $file = Get-Item -LiteralPath $path -ErrorAction Stop
+          if ($file.VersionInfo.ProductVersion -ne $env:T3CODE_DESKTOP_VERSION) {
+            throw 'Installer ProductVersion does not match the locked version.'
+          }
+          Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256
+          "path=$path" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: l10nflow-windows-x64
+          path: ${{ steps.installer.outputs.path }}
+          if-no-files-found: error
